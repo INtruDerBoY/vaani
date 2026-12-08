@@ -2,23 +2,23 @@
   "rewrites": [
     {
       "source": "/auth/:path*",
-      "destination": "https://YOUR-RENDER-BACKEND.onrender.com/auth/:path*"
+      "destination": "https://vaani-nqbj.onrender.com/auth/:path*"
     },
     {
       "source": "/chats/:path*",
-      "destination": "https://YOUR-RENDER-BACKEND.onrender.com/chats/:path*"
+      "destination": "https://vaani-nqbj.onrender.com/chats/:path*"
     },
     {
       "source": "/messages/:path*",
-      "destination": "https://YOUR-RENDER-BACKEND.onrender.com/messages/:path*"
+      "destination": "https://vaani-nqbj.onrender.com/messages/:path*"
     },
     {
       "source": "/admin/:path*",
-      "destination": "https://YOUR-RENDER-BACKEND.onrender.com/admin/:path*"
+      "destination": "https://vaani-nqbj.onrender.com/admin/:path*"
     },
     {
       "source": "/uploads/:path*",
-      "destination": "https://YOUR-RENDER-BACKEND.onrender.com/uploads/:path*"
+      "destination": "https://vaani-nqbj.onrender.com/uploads/:path*"
     },
     {
       "source": "/(.*)",
