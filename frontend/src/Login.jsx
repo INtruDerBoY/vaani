@@ -39,6 +39,7 @@ export default function Login({ onLogin }) {
         headers: { Authorization: `Bearer ${loginData.access_token}` },
       });
       const meData = await meRes.json();
+      if (!meRes.ok) throw new Error(meData.detail || 'Failed to load profile');
 
       onLogin(loginData.access_token, loginData.role, meData);
     } catch (err) {

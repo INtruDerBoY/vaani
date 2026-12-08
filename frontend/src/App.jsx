@@ -1,18 +1,28 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import Login from './Login.jsx';
 import Sidebar from './Sidebar.jsx';
 import Chat from './Chat.jsx';
 import Admin from './Admin.jsx';
 
+function safeParseUser() {
+  try {
+    const raw = localStorage.getItem('user');
+    return raw ? JSON.parse(raw) : null;
+  } catch {
+    localStorage.removeItem('user');
+    return null;
+  }
+}
+
 export default function App() {
   const [token, setToken] = useState(localStorage.getItem('token') || '');
-  const [user, setUser] = useState(
-    localStorage.getItem('user') ? JSON.parse(localStorage.getItem('user')) : null
-  );
+  const [user, setUser] = useState(safeParseUser);
   const [chats, setChats] = useState([]);
+  const [chatsLoaded, setChatsLoaded] = useState(false);
   const [activeChatId, setActiveChatId] = useState(null);
   const [currentTab, setCurrentTab] = useState('chat'); // 'chat' or 'admin'
   const [isSidebarOpen, setIsSidebarOpen] = useState(false);
+  const creatingChatRef = useRef(false);
 
   // Load user profile if token exists
   useEffect(() => {
@@ -37,7 +47,14 @@ export default function App() {
     fetch('/chats', {
       headers: { Authorization: `Bearer ${token}` },
     })
-      .then((res) => res.json())
+      .then((res) => {
+        if (res.status === 401) {
+          handleLogout();
+          return null;
+        }
+        if (!res.ok) return null;
+        return res.json();
+      })
       .then((data) => {
         if (Array.isArray(data)) {
           setChats(data);
@@ -46,11 +63,17 @@ export default function App() {
           }
         }
       })
-      .catch((err) => console.error(err));
+      .catch((err) => console.error(err))
+      .finally(() => setChatsLoaded(true));
   };
 
   useEffect(() => {
-    if (token) loadChats();
+    if (token) {
+      setChatsLoaded(false);
+      loadChats();
+    } else {
+      setChatsLoaded(false);
+    }
   }, [token]);
 
   const handleLogin = (newToken, newRole, userData) => {
@@ -64,12 +87,15 @@ export default function App() {
     setToken('');
     setUser(null);
     setChats([]);
+    setChatsLoaded(false);
     setActiveChatId(null);
     localStorage.removeItem('token');
     localStorage.removeItem('user');
   };
 
   const handleNewChat = async () => {
+    if (!token || creatingChatRef.current) return null;
+    creatingChatRef.current = true;
     try {
       const res = await fetch('/chats', {
         method: 'POST',
@@ -79,14 +105,27 @@ export default function App() {
         },
         body: JSON.stringify({ title: 'New Chat' }),
       });
+      if (!res.ok) return null;
       const data = await res.json();
-      setChats((prev) => [data, ...prev]);
+      if (!data?.id) return null;
+      setChats((prev) => [data, ...prev.filter((c) => c?.id && c.id !== data.id)]);
       setActiveChatId(data.id);
       setCurrentTab('chat');
+      return data.id;
     } catch (err) {
       console.error(err);
+      return null;
+    } finally {
+      creatingChatRef.current = false;
     }
   };
+
+  // Auto-create an initial chat once chat list finishes loading (never during render)
+  useEffect(() => {
+    if (token && chatsLoaded && currentTab === 'chat' && chats.length === 0 && !activeChatId) {
+      handleNewChat();
+    }
+  }, [token, chatsLoaded, currentTab, chats.length, activeChatId]);
 
   const handleDeleteChat = async (id) => {
     try {
@@ -112,11 +151,6 @@ export default function App() {
         <Login onLogin={handleLogin} />
       </>
     );
-  }
-
-  // Ensure there is at least one active chat when entering chat view
-  if (currentTab === 'chat' && chats.length === 0 && !activeChatId) {
-    handleNewChat();
   }
 
   return (
@@ -149,6 +183,7 @@ export default function App() {
             chatId={activeChatId}
             token={token}
             onToggleSidebar={() => setIsSidebarOpen(!isSidebarOpen)}
+            onEnsureChat={handleNewChat}
           />
         )}
       </div>

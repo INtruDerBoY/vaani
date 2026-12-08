@@ -125,6 +125,7 @@ export default function Chat({
   chatId,
   token,
   onToggleSidebar,
+  onEnsureChat,
 }) {
   const [language, setLanguage] = useState('auto');
   const [messages, setMessages] = useState([]);
@@ -189,7 +190,7 @@ export default function Chat({
 
   const handleSend = async (questionText) => {
     const query = questionText || input;
-    if (!query.trim() || !chatId || loading) return;
+    if (!query.trim() || loading) return;
 
     const userMessage = { id: Date.now(), role: 'user', content: query };
     setMessages((prev) => [...prev, userMessage]);
@@ -197,7 +198,15 @@ export default function Chat({
     setLoading(true);
 
     try {
-      const res = await fetch(`/chats/${chatId}/ask`, {
+      let targetChatId = chatId;
+      if (!targetChatId && onEnsureChat) {
+        targetChatId = await onEnsureChat();
+      }
+      if (!targetChatId) {
+        throw new Error('Could not connect to chat session. Please wait a moment and try again.');
+      }
+
+      const res = await fetch(`/chats/${targetChatId}/ask`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -425,12 +434,12 @@ export default function Chat({
           value={input}
           onChange={(e) => setInput(e.target.value)}
           placeholder={inputPlaceholders[language] || inputPlaceholders.auto}
-          disabled={loading || !chatId}
+          disabled={loading}
         />
         <button
           type="submit"
           className="btn-primary"
-          disabled={loading || !input.trim() || !chatId}
+          disabled={loading || !input.trim()}
         >
           Send
         </button>
