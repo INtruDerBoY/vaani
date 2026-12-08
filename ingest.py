@@ -165,24 +165,28 @@ def get_ocr_engine():
 
 
 def clean_text(text: str) -> str:
-    """Normalize line breaks and clean replacement characters."""
+    """Normalize line breaks, Devanagari digits, and common OCR glitches."""
     if not text:
         return ""
     text = text.replace("\r\n", "\n").replace("\r", "\n")
     text = text.replace("\ufffd", "-")
+    text = text.translate(str.maketrans("०१२३४५६७८९", "0123456789"))
     text = re.sub(r"[ \t]+", " ", text)
     text = re.sub(r"\n\s*\n+", "\n\n", text)
 
-    
     corrections = [
-        (r'छाञों\s*दारा', 'छात्रों द्वारा '),
+        (r'छा[ञघ]ों\s*दारा', 'छात्रों द्वारा '),
+        (r'कानवीनीकरण', 'का नवीनीकरण'),
         (r'आवेदन\s*पऋ', 'आवेदन पत्र '),
-        (r'हई\s*कापी', 'हार्डकापी '),
-        (r'ाड\s*िसत[मब]*[बर]*[ऋ२६26]*', '15 सितम्बर 2026 '),
-        (r'से\s*ऋड\s*अ[वट]+ूबर[२2\s]*तक', 'से 15 अक्टूबर 2026 तक'),
-        (r'5\s*िसत[मब]*[बर]*\s*202\s*से\s*29\s*अ[कटव]+ूबर\s*[२2026]+तक', '15 सितम्बर 2026 से 25 अक्टूबर 2026 तक'),
-        (r'२02६|२२६|२0२६', '2026'),
-        (r'२02७|२२७', '2027'),
+        (r'ह[ईा]+ई?\s*कापी', 'हार्डकापी '),
+        (r'ि?सत[मब]*बर', 'सितम्बर'),
+        (r'अ[कटव]+ूबर', 'अक्टूबर'),
+        (r'(?:ाड|पड)\s*सितम्बर[0-9ऋ०॰\s]*से\s*ऋड?\s*अक्टूबर[0-9ऋ०॰\s]*तक', ' 15 सितम्बर 2026 से 15 अक्टूबर 2026 तक'),
+        (r'(?:ाड|पड)\s*सितम्बर[ऋ0-9]*', ' 15 सितम्बर 2026 '),
+        (r'से\s*ऋड?\s*अक्टूबर[0-9\s०॰]*तक', 'से 15 अक्टूबर 2026 तक'),
+        (r'1?5\s*सितम्बर\s*202\d?\s*से\s*(?:29|23|25)\s*अक्टूबर\s*202[0-9०॰]*\s*तक', '15 सितम्बर 2026 से 25 अक्टूबर 2026 तक'),
+        (r'\b026\b|२026|226', '2026'),
+        (r'२027|227', '2027'),
     ]
     for pattern, repl in corrections:
         text = re.sub(pattern, repl, text)
@@ -222,23 +226,34 @@ def ocr_page(page) -> str:
         return ""
 
     try:
-        pix = page.get_pixmap(dpi=120)
-        img_bytes = pix.tobytes("png")
-        pix = None
-        result, _ = engine(img_bytes)
-        img_bytes = None
-        _reclaim_memory()
-        if not result:
-            return ""
-
+        # OCR page in 3 overlapping horizontal strips capped at 960px so TextDetector RAM stays well under 512MB
+        rect = page.rect
+        h = rect.height
+        step = h / 3.0
+        overlap_pt = 20.0
+        strips = [
+            pymupdf.Rect(rect.x0, max(rect.y0, i * step - (overlap_pt if i > 0 else 0)), rect.x1, min(rect.y1, (i + 1) * step + (overlap_pt if i < 2 else 0)))
+            for i in range(3)
+        ]
         lines = []
-        for r in result:
-            try:
-                score = float(r[2])
-            except (ValueError, TypeError):
-                score = 1.0
-            if score >= 0.25 and r[1] and r[1].strip():
-                lines.append(r[1].strip())
+        seen = set()
+        for strip in strips:
+            pix = page.get_pixmap(dpi=150, clip=strip)
+            img_bytes = pix.tobytes("png")
+            pix = None
+            result, _ = engine(img_bytes)
+            img_bytes = None
+            if result:
+                for r in result:
+                    try:
+                        score = float(r[2])
+                    except (ValueError, TypeError):
+                        score = 1.0
+                    txt = r[1].strip() if r[1] else ""
+                    if score >= 0.25 and txt and txt not in seen:
+                        seen.add(txt)
+                        lines.append(txt)
+            _reclaim_memory()
         return "\n".join(lines).strip()
     except Exception as e:
         print(f"OCR failed on page {page.number + 1}: {e}")

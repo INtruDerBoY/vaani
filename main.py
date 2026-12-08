@@ -60,6 +60,12 @@ os.makedirs(upload_dir, exist_ok=True)
 app.mount("/uploads", StaticFiles(directory=upload_dir), name="uploads")
 
 
-@app.get("/")
+@app.api_route("/", methods=["GET", "HEAD"])
 def root():
     return {"message": "CSJMU Vaani API is running"}
+
+
+@app.api_route("/health", methods=["GET", "HEAD"])
+def health_check():
+    """Lightweight keep-alive endpoint for uptime monitors (supports GET and HEAD)."""
+    return {"status": "ok"}
