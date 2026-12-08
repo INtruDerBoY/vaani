@@ -1,24 +1,118 @@
+import ctypes
+import gc
 import os
 import re
+import threading
+
+os.environ.setdefault("OMP_NUM_THREADS", "1")
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+os.environ.setdefault("MKL_NUM_THREADS", "1")
+os.environ.setdefault("NUMEXPR_NUM_THREADS", "1")
+os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
+
 import pymupdf
 import chromadb
 from sqlalchemy.orm import Session
 from models import DATA_DIR, Document, Chunk
 
 
+def _patch_onnx_low_mem():
+    """Constrain onnxruntime InferenceSession threads & memory arenas for 512MB Render Free tier."""
+    try:
+        import onnxruntime as ort
+        if getattr(ort, "_vaani_low_mem_patched", False):
+            return
+        orig_session = ort.InferenceSession
+
+        def _low_mem_session(path_or_bytes, sess_options=None, providers=None, **kwargs):
+            opts = sess_options or ort.SessionOptions()
+            opts.intra_op_num_threads = 1
+            opts.inter_op_num_threads = 1
+            opts.enable_cpu_mem_arena = False
+            opts.enable_mem_pattern = False
+            return orig_session(path_or_bytes, sess_options=opts, providers=providers, **kwargs)
+
+        ort.InferenceSession = _low_mem_session
+        ort._vaani_low_mem_patched = True
+    except Exception:
+        pass
+
+
+def _reclaim_memory():
+    """Force Python GC and ask Linux glibc to return freed heap arenas to the OS."""
+    gc.collect()
+    try:
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except Exception:
+        pass
+
+
+_patch_onnx_low_mem()
+
 CHROMA_DIR = os.path.join(DATA_DIR, "chroma_db")
 os.makedirs(CHROMA_DIR, exist_ok=True)
 
+_GEMINI_KEY = (os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY") or "").strip()
+_COLLECTION_NAME = "college_docs_gemini" if _GEMINI_KEY else "college_docs"
+
 chroma_client = chromadb.PersistentClient(path=CHROMA_DIR)
 collection = chroma_client.get_or_create_collection(
-    name="college_docs",
-    metadata={"hnsw:space": "cosine"}
+    name=_COLLECTION_NAME,
+    metadata={"hnsw:space": "cosine"},
 )
 
-CHUNK_SIZE = 1800  
-CHUNK_OVERLAP = 250  
+CHUNK_SIZE = 1800
+CHUNK_OVERLAP = 250
 
 _ocr_engine = None
+_local_ef = None
+_ingest_lock = threading.Lock()
+
+
+def _unload_ocr_engine():
+    """Release RapidOCR ONNX models from RAM once text extraction completes."""
+    global _ocr_engine
+    if _ocr_engine not in (None, False):
+        _ocr_engine = None
+        _reclaim_memory()
+
+
+def _unload_local_embedder():
+    """Release cached ONNXMiniLM_L6_V2 session from RAM."""
+    global _local_ef
+    if _local_ef is not None:
+        _local_ef = None
+        _reclaim_memory()
+
+
+def _embed_texts(texts: list[str]) -> list[list[float]]:
+    """Compute embeddings using Gemini (0MB local RAM) if configured, else low-mem micro-batched MiniLM."""
+    if not texts:
+        return []
+
+    gemini_key = (os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY") or "").strip()
+    if gemini_key:
+        from google import genai
+        client = genai.Client(api_key=gemini_key)
+        all_embs = []
+        for i in range(0, len(texts), 16):
+            batch = texts[i : i + 16]
+            resp = client.models.embed_content(model="gemini-embedding-001", contents=batch)
+            for emb in resp.embeddings:
+                all_embs.append(list(emb.values))
+        return all_embs
+
+    global _local_ef
+    from chromadb.utils.embedding_functions.onnx_mini_lm_l6_v2 import ONNXMiniLM_L6_V2
+
+    if _local_ef is None:
+        _local_ef = ONNXMiniLM_L6_V2()
+
+    out = []
+    for i in range(0, len(texts), 2):
+        batch = texts[i : i + 2]
+        out.extend(_local_ef._forward(batch, batch_size=2).tolist())
+    return out
 
 
 def get_ocr_engine():
@@ -162,90 +256,108 @@ def chunk_text(text: str, chunk_size: int = CHUNK_SIZE, overlap: int = CHUNK_OVE
 
 
 def process_pdf(doc_id: int, file_path: str, db: Session):
-    """Extracts text page-by-page (with Hindi OCR when needed), chunks it, and saves vectors to ChromaDB."""
-    doc_record = db.query(Document).filter(Document.id == doc_id).first()
-    if not doc_record:
-        return
+    """Extracts text page-by-page (with Hindi OCR when needed), chunks it, and saves vectors under sequential lock."""
+    with _ingest_lock:
+        doc_record = db.query(Document).filter(Document.id == doc_id).first()
+        if not doc_record:
+            return
 
-    pdf = None
-    try:
-        pdf = pymupdf.open(file_path)
-        doc_record.page_count = len(pdf)
-        doc_record.status = "processing"
-        db.commit()
+        # Ensure embedding model is unloaded before OCR/PDF work so peak RAM stays well under 512MB
+        _unload_local_embedder()
 
-        chunk_counter = 0
-        current_section = doc_record.category or "General"
+        pdf = None
+        try:
+            pdf = pymupdf.open(file_path)
+            doc_record.page_count = len(pdf)
+            doc_record.status = "processing"
+            db.commit()
 
-        batch_ids = []
-        batch_docs = []
-        batch_metas = []
-        chunk_entries = []
+            chunk_counter = 0
+            current_section = doc_record.category or "General"
 
-        for page_index in range(len(pdf)):
-            page_number = page_index + 1
-            page = pdf[page_index]
-            page_text = extract_page_text(page)
+            batch_ids = []
+            batch_docs = []
+            batch_metas = []
+            chunk_entries = []
 
-            if not page_text:
-                continue
+            for page_index in range(len(pdf)):
+                page_number = page_index + 1
+                page = pdf[page_index]
+                page_text = extract_page_text(page)
 
-           
-            domain_match = re.search(r"(Domain\s+\d+:[^\n]+|Domain\s+\d+[^\n]+)", page_text)
-            if domain_match:
-                current_section = domain_match.group(1).strip()
-            sec_match = re.search(r"(\d+\.\d+\s+[^\n]+)", page_text)
-            page_title = sec_match.group(1).strip() if sec_match else current_section
+                if page_index % 5 == 4:
+                    _reclaim_memory()
 
-            page_chunks = chunk_text(page_text)
-            for chunk_content in page_chunks:
-                vector_id = f"doc_{doc_id}_p{page_number}_c{chunk_counter}"
+                if not page_text:
+                    continue
 
-               
-                indexed_content = f"[{doc_record.filename}, Page {page_number}]: {chunk_content}"
+                domain_match = re.search(r"(Domain\s+\d+:[^\n]+|Domain\s+\d+[^\n]+)", page_text)
+                if domain_match:
+                    current_section = domain_match.group(1).strip()
+                sec_match = re.search(r"(\d+\.\d+\s+[^\n]+)", page_text)
+                page_title = sec_match.group(1).strip() if sec_match else current_section
 
-                batch_ids.append(vector_id)
-                batch_docs.append(indexed_content)
-                batch_metas.append({
-                    "document_id": doc_id,
-                    "document_name": doc_record.filename,
-                    "category": doc_record.category or "General",
-                    "department": doc_record.department or "All",
-                    "year": str(doc_record.year or "All"),
-                    "page": page_number,
-                    "section": page_title[:100],
-                })
+                page_chunks = chunk_text(page_text)
+                for chunk_content in page_chunks:
+                    vector_id = f"doc_{doc_id}_p{page_number}_c{chunk_counter}"
+                    indexed_content = f"[{doc_record.filename}, Page {page_number}]: {chunk_content}"
 
-                chunk_entries.append(Chunk(
-                    document_id=doc_id,
-                    page_number=page_number,
-                    section_title=page_title[:100],
-                    chunk_index=chunk_counter,
-                    vector_id=vector_id,
-                ))
-                chunk_counter += 1
+                    batch_ids.append(vector_id)
+                    batch_docs.append(indexed_content)
+                    batch_metas.append({
+                        "document_id": doc_id,
+                        "document_name": doc_record.filename,
+                        "category": doc_record.category or "General",
+                        "department": doc_record.department or "All",
+                        "year": str(doc_record.year or "All"),
+                        "page": page_number,
+                        "section": page_title[:100],
+                    })
 
-        for b_start in range(0, len(batch_ids), 16):
-            b_end = b_start + 16
-            collection.add(
-                ids=batch_ids[b_start:b_end],
-                documents=batch_docs[b_start:b_end],
-                metadatas=batch_metas[b_start:b_end],
-            )
+                    chunk_entries.append(Chunk(
+                        document_id=doc_id,
+                        page_number=page_number,
+                        section_title=page_title[:100],
+                        chunk_index=chunk_counter,
+                        vector_id=vector_id,
+                    ))
+                    chunk_counter += 1
 
-        db.add_all(chunk_entries)
-        doc_record.status = "ready"
-        db.commit()
-    except Exception as e:
-        doc_record.status = "failed"
-        db.commit()
-        raise e
-    finally:
-        if pdf is not None:
-            try:
-                pdf.close()
-            except Exception:
-                pass
+            # Close PDF and unload OCR engine BEFORE loading embedding model
+            pdf.close()
+            pdf = None
+            _unload_ocr_engine()
+
+            # Embed in micro-batches using explicit low-mem embeddings and store in ChromaDB
+            for b_start in range(0, len(batch_ids), 8):
+                b_end = b_start + 8
+                slice_docs = batch_docs[b_start:b_end]
+                slice_embs = _embed_texts(slice_docs)
+                collection.add(
+                    ids=batch_ids[b_start:b_end],
+                    documents=slice_docs,
+                    embeddings=slice_embs,
+                    metadatas=batch_metas[b_start:b_end],
+                )
+                del slice_embs
+                _reclaim_memory()
+
+            db.add_all(chunk_entries)
+            doc_record.status = "ready"
+            db.commit()
+        except Exception as e:
+            doc_record.status = "failed"
+            db.commit()
+            raise e
+        finally:
+            if pdf is not None:
+                try:
+                    pdf.close()
+                except Exception:
+                    pass
+            _unload_ocr_engine()
+            _unload_local_embedder()
+            _reclaim_memory()
 
 
 def delete_document_vectors(doc_id: int, db: Session):
@@ -296,14 +408,27 @@ def query_similar_chunks(queries, n_results: int = 10, category: str = None):
 
     # Separate ASCII/English-heavy queries from pure-Devanagari queries so [UNK] collisions
     # in English-only MiniLM embeddings don't falsely outrank real semantic matches.
-    for q in queries:
+    try:
+        q_embeddings = _embed_texts(queries)
+    except Exception as e:
+        print(f"Error computing query embeddings: {e}")
+        q_embeddings = []
+
+    for idx_q, q in enumerate(queries):
         is_mostly_hindi = len(re.findall(r"[\u0900-\u097F]", q)) > len(re.findall(r"[A-Za-z]", q))
         try:
-            results = collection.query(
-                query_texts=[q],
-                n_results=semantic_k,
-                where=where_filter,
-            )
+            if idx_q < len(q_embeddings):
+                results = collection.query(
+                    query_embeddings=[q_embeddings[idx_q]],
+                    n_results=semantic_k,
+                    where=where_filter,
+                )
+            else:
+                results = collection.query(
+                    query_texts=[q],
+                    n_results=semantic_k,
+                    where=where_filter,
+                )
             docs = results.get("documents", [[]])[0]
             metas = results.get("metadatas", [[]])[0]
             ids = results.get("ids", [[]])[0]
