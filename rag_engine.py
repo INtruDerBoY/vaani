@@ -34,7 +34,24 @@ except ImportError:
 
 @traceable(name="ChromaDB Retrieval", run_type="retriever")
 def retrieve_context_chunks(search_queries, category: str = None):
-    return query_similar_chunks(search_queries, n_results=6, category=category)
+    return query_similar_chunks(search_queries, n_results=10, category=category)
+
+
+def detect_question_language(text: str) -> str:
+    """Detect whether a user question is Hindi (Devanagari), Hinglish, or English."""
+    if not text:
+        return "en"
+    if re.search(r"[\u0900-\u097F]", text):
+        return "hi"
+    hinglish_markers = re.compile(
+        r"\b(kya|kaun|kab|kaha|kahan|kaise|kese|kitna|kitni|kitne|hai|hain|hoga|hogi|honge|"
+        r"ka|ki|ke|ko|mein|batao|bataiye|chahiye|milega|milegi|samjhao|jankari|madad|"
+        r"kare|karein|karna|chhatravritti|pariksha|shulk)\b",
+        re.IGNORECASE,
+    )
+    if hinglish_markers.search(text):
+        return "hinglish"
+    return "en"
 
 
 @traceable(name="Groq LLM Generation", run_type="llm")
@@ -95,8 +112,12 @@ def generate_rag_answer(
     target_language: str = "auto",
     chat_history: list = None,
 ) -> dict:
+    resolved_lang = (target_language or "auto").lower()
+    if resolved_lang == "auto":
+        resolved_lang = detect_question_language(question)
+
     # 0a. Input Guardrails (prompt injection, credential fishing, unsafe content)
-    guard_in = check_input_guardrails(question, target_language=target_language)
+    guard_in = check_input_guardrails(question, target_language=resolved_lang)
     if not guard_in["allowed"]:
         return {
             "answer": guard_in["message"],
@@ -109,11 +130,11 @@ def generate_rag_answer(
     # 0b. Check for conversational pleasantries (greetings, identity, thanks, bye)
     intent = detect_conversational_intent(question)
     if intent:
-        lang = (target_language or "auto").lower()
-        if lang == "auto" and re.search(r"[\u0900-\u097F]", question):
-            lang = "hi"
+        lang_key = (target_language or "auto").lower()
+        if lang_key == "auto" and re.search(r"[\u0900-\u097F]", question):
+            lang_key = "hi"
         response_text = (
-            CONVERSATIONAL_RESPONSES.get(intent, {}).get(lang)
+            CONVERSATIONAL_RESPONSES.get(intent, {}).get(lang_key)
             or CONVERSATIONAL_RESPONSES.get(intent, {}).get("auto", "")
         )
         if response_text:
@@ -127,42 +148,47 @@ def generate_rag_answer(
     api_key = os.getenv("GROQ_API_KEY")
     client = Groq(api_key=api_key) if api_key else None
 
-   
     search_queries = generate_bilingual_search_queries(question, chat_history, client) if client else [question]
     primary_query = search_queries[0] if search_queries else question
 
-  
+    # Soft category hint only when explicit category was not provided; never exclude Hostel/Placements/Examinations docs
+    auto_category = None
     active_category = category
     if not active_category:
         combined_q_text = " ".join([question] + search_queries).lower()
-        if any(kw in combined_q_text for kw in ["scholar", "छात्रवृत्ति", "renewal", "नवीनीकरण"]):
-            active_category = "Scholarships"
-        elif any(kw in combined_q_text for kw in ["hostel", "mess", "academic", "syllabus", "b.tech", "cse", "ece", "me"]):
-            active_category = "Academics"
+        if any(kw in combined_q_text for kw in ["scholar", "छात्रवृत्ति", "नवीनीकरण"]):
+            auto_category = "Scholarships"
+            active_category = auto_category
 
-  
+    def _collect_valid(retrieved_payload):
+        docs = retrieved_payload.get("documents", [[]])[0]
+        metas = retrieved_payload.get("metadatas", [[]])[0]
+        distances = retrieved_payload.get("distances", [[]])[0] if "distances" in retrieved_payload and retrieved_payload["distances"] else []
+        chunks_out = []
+        sources_out = []
+        for i, doc_text in enumerate(docs):
+            dist = distances[i] if i < len(distances) else 0.0
+            if dist <= SIMILARITY_THRESHOLD or not distances:
+                meta = metas[i]
+                safe_text = sanitize_context_chunk(doc_text)
+                chunks_out.append(f"[{meta.get('document_name')}, Page {meta.get('page')}]: {safe_text}")
+                sources_out.append({
+                    "document": meta.get("document_name"),
+                    "page": meta.get("page"),
+                    "snippet": safe_text[:180] + ("..." if len(safe_text) > 180 else ""),
+                })
+        return chunks_out, sources_out
+
     retrieved = retrieve_context_chunks(search_queries, category=active_category)
-    docs = retrieved.get("documents", [[]])[0]
-    metas = retrieved.get("metadatas", [[]])[0]
-    distances = retrieved.get("distances", [[]])[0] if "distances" in retrieved and retrieved["distances"] else []
+    valid_chunks, sources = _collect_valid(retrieved)
 
-   
-    valid_chunks = []
-    sources = []
-    for i, doc_text in enumerate(docs):
-        dist = distances[i] if i < len(distances) else 0.0
-        if dist <= SIMILARITY_THRESHOLD or not distances:
-            meta = metas[i]
-            safe_text = sanitize_context_chunk(doc_text)
-            valid_chunks.append(f"[{meta.get('document_name')}, Page {meta.get('page')}]: {safe_text}")
-            sources.append({
-                "document": meta.get("document_name"),
-                "page": meta.get("page"),
-                "snippet": safe_text[:180] + ("..." if len(safe_text) > 180 else ""),
-            })
+    # Fall back to searching all categories if auto-detected category yielded nothing
+    if not valid_chunks and auto_category:
+        retrieved = retrieve_context_chunks(search_queries, category=None)
+        valid_chunks, sources = _collect_valid(retrieved)
 
     if not valid_chunks:
-        fb = FALLBACK_MESSAGES.get(target_language, FALLBACK_MESSAGE)
+        fb = FALLBACK_MESSAGES.get(resolved_lang, FALLBACK_MESSAGE)
         return {"answer": fb, "sources": [], "found": False, "search_query": primary_query}
 
     context_str = "\n\n".join(valid_chunks)
@@ -175,10 +201,9 @@ def generate_rag_answer(
             "search_query": primary_query,
         }
 
-  
     try:
         candidate_models = ["openai/gpt-oss-120b", "openai/gpt-oss-20b", "qwen/qwen3.8-27b"]
-        system_prompt = get_multilingual_system_prompt(target_language)
+        system_prompt = get_multilingual_system_prompt(resolved_lang)
 
         
         llm_messages = [{"role": "system", "content": system_prompt}]
@@ -202,7 +227,7 @@ def generate_rag_answer(
         raw_answer = call_groq_llm(client, candidate_models, llm_messages)
 
         # Apply output guardrails (secret/prompt leak prevention & HTML sanitization)
-        guard_out = apply_output_guardrails(raw_answer, target_language=target_language, question=question)
+        guard_out = apply_output_guardrails(raw_answer, target_language=resolved_lang, question=question)
         answer = guard_out["answer"]
 
         fallback_check = (not guard_out["safe"]) or any(

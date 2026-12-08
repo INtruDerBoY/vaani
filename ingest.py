@@ -252,23 +252,51 @@ def delete_document_vectors(doc_id: int, db: Session):
     db.commit()
 
 
-def query_similar_chunks(queries, n_results: int = 5, category: str = None):
-    """Returns top-k matching chunks for one or multiple search queries, deduplicated and sorted by distance."""
+def _tokenize_for_match(text: str) -> set[str]:
+    """Extract lowercase alphanumeric and Devanagari tokens for lexical matching."""
+    if not text:
+        return set()
+    stopwords = {
+        "the", "is", "are", "was", "were", "what", "which", "who", "whom", "when",
+        "where", "why", "how", "for", "from", "with", "about", "into", "that", "this",
+        "can", "will", "does", "did", "have", "has", "had", "and", "or", "not", "all",
+        "any", "tell", "give", "me", "you", "your", "please", "details", "info",
+        "information", "official", "college", "university", "document", "documents",
+        "kya", "kaun", "kab", "kaha", "kaise", "hai", "hain", "ho", "ka", "ki", "ke",
+        "ko", "se", "me", "mein", "par", "aur", "batao", "bataiye",
+        "का", "की", "के", "को", "से", "में", "पर", "और", "है", "हैं", "क्या", "कौन", "कब", "कैसे",
+    }
+    tokens = re.findall(r"[a-z0-9]+(?:\.[a-z0-9]+)*|[\u0900-\u097F]+", text.lower())
+    return {t for t in tokens if len(t) >= 2 and t not in stopwords}
+
+
+def query_similar_chunks(queries, n_results: int = 10, category: str = None):
+    """Returns top-k matching chunks combining ChromaDB vector search with lexical overlap reranking."""
     if isinstance(queries, str):
         queries = [queries]
+    queries = [q.strip() for q in queries if q and q.strip()]
+    if not queries:
+        return {"documents": [[]], "metadatas": [[]], "distances": [[]], "ids": [[]]}
+
+    total_count = collection.count()
+    if total_count == 0:
+        return {"documents": [[]], "metadatas": [[]], "distances": [[]], "ids": [[]]}
 
     where_filter = {"category": category} if category else None
 
+    # Fetch candidate pool via ChromaDB semantic search
+    semantic_k = min(max(n_results * 2, 12), total_count)
     matches_by_id = {}
 
+    # Separate ASCII/English-heavy queries from pure-Devanagari queries so [UNK] collisions
+    # in English-only MiniLM embeddings don't falsely outrank real semantic matches.
     for q in queries:
-        if not q or not q.strip():
-            continue
+        is_mostly_hindi = len(re.findall(r"[\u0900-\u097F]", q)) > len(re.findall(r"[A-Za-z]", q))
         try:
             results = collection.query(
-                query_texts=[q.strip()],
-                n_results=n_results,
-                where=where_filter
+                query_texts=[q],
+                n_results=semantic_k,
+                where=where_filter,
             )
             docs = results.get("documents", [[]])[0]
             metas = results.get("metadatas", [[]])[0]
@@ -277,16 +305,52 @@ def query_similar_chunks(queries, n_results: int = 5, category: str = None):
 
             for i, doc_id in enumerate(ids):
                 dist = distances[i] if i < len(distances) else 0.0
-                if doc_id not in matches_by_id or dist < matches_by_id[doc_id]["distance"]:
+                # Mild penalty for pure-Devanagari embedding distances in MiniLM
+                adj_dist = dist + (0.12 if is_mostly_hindi else 0.0)
+                if doc_id not in matches_by_id or adj_dist < matches_by_id[doc_id]["distance"]:
                     matches_by_id[doc_id] = {
                         "id": doc_id,
                         "document": docs[i],
                         "metadata": metas[i],
-                        "distance": dist
+                        "distance": adj_dist,
                     }
         except Exception as e:
             print(f"Error querying ChromaDB for query '{q}': {e}")
             continue
+
+    # Also compute lexical matches across the filtered corpus so exact entities/terms
+    # (names, dates, hostel names, codes) inside long chunks are never dropped.
+    query_tokens = set()
+    for q in queries:
+        query_tokens.update(_tokenize_for_match(q))
+
+    if query_tokens:
+        try:
+            corpus = collection.get(where=where_filter, include=["documents", "metadatas"])
+            c_ids = corpus.get("ids", [])
+            c_docs = corpus.get("documents", [])
+            c_metas = corpus.get("metadatas", [])
+            for cid, cdoc, cmeta in zip(c_ids, c_docs, c_metas):
+                doc_tokens = _tokenize_for_match(cdoc)
+                overlap = query_tokens & doc_tokens
+                if not overlap:
+                    continue
+                lex_ratio = len(overlap) / max(len(query_tokens), 1)
+                if cid in matches_by_id:
+                    matches_by_id[cid]["distance"] = max(
+                        0.0, matches_by_id[cid]["distance"] - min(0.28, lex_ratio * 0.45)
+                    )
+                elif len(overlap) >= 2 or (len(query_tokens) <= 2 and len(overlap) >= 1):
+                    # Surface lexical-only hits with synthetic distance scaled by overlap
+                    synth_dist = max(0.25, 0.72 - min(0.35, lex_ratio * 0.55))
+                    matches_by_id[cid] = {
+                        "id": cid,
+                        "document": cdoc,
+                        "metadata": cmeta,
+                        "distance": synth_dist,
+                    }
+        except Exception as e:
+            print(f"Error in lexical corpus lookup: {e}")
 
     all_matches = list(matches_by_id.values())
     all_matches.sort(key=lambda x: x["distance"])
@@ -296,5 +360,5 @@ def query_similar_chunks(queries, n_results: int = 5, category: str = None):
         "documents": [[m["document"] for m in top_matches]],
         "metadatas": [[m["metadata"] for m in top_matches]],
         "distances": [[m["distance"] for m in top_matches]],
-        "ids": [[m["id"] for m in top_matches]]
+        "ids": [[m["id"] for m in top_matches]],
     }
