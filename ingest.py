@@ -125,19 +125,37 @@ def get_ocr_engine():
 
     try:
         from huggingface_hub import hf_hub_download
-        from rapidocr_onnxruntime.rapid_ocr_api import RapidOCR, root_dir, read_yaml
+        from rapidocr_onnxruntime.rapid_ocr_api import (
+            RapidOCR,
+            root_dir,
+            read_yaml,
+            concat_model_path,
+            LoadImage,
+        )
+        from rapidocr_onnxruntime.ch_ppocr_v3_det import TextDetector
         from rapidocr_onnxruntime.ch_ppocr_v3_rec import TextRecognizer
 
         rec_path = hf_hub_download('monkt/paddleocr-onnx', 'languages/hindi/rec.onnx')
         dict_path = hf_hub_download('monkt/paddleocr-onnx', 'languages/hindi/dict.txt')
 
-        config = read_yaml(str(root_dir / 'config.yaml'))
+        # Build RapidOCR directly with Hindi Rec + capped Det side length, skipping unused Chinese Rec & Cls ONNX models
+        config = concat_model_path(read_yaml(str(root_dir / 'config.yaml')))
+        config['Det']['limit_type'] = 'max'
+        config['Det']['limit_side_len'] = 960
         config['Rec']['model_path'] = rec_path
         config['Rec']['keys_path'] = dict_path
-        config['Rec']['rec_batch_num'] = 4
+        config['Rec']['rec_batch_num'] = 1
 
-        engine = RapidOCR()
+        engine = RapidOCR.__new__(RapidOCR)
+        engine.print_verbose = False
+        engine.text_score = config['Global']['text_score']
+        engine.min_height = config['Global']['min_height']
+        engine.width_height_ratio = config['Global']['width_height_ratio']
+        engine.use_text_det = True
+        engine.use_angle_cls = False
+        engine.text_detector = TextDetector(config['Det'])
         engine.text_recognizer = TextRecognizer(config['Rec'])
+        engine.load_img = LoadImage()
         _ocr_engine = engine
         return _ocr_engine
     except Exception as e:
@@ -204,11 +222,12 @@ def ocr_page(page) -> str:
         return ""
 
     try:
-        pix = page.get_pixmap(dpi=150)
+        pix = page.get_pixmap(dpi=120)
         img_bytes = pix.tobytes("png")
         pix = None
         result, _ = engine(img_bytes)
         img_bytes = None
+        _reclaim_memory()
         if not result:
             return ""
 
