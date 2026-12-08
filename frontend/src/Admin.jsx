@@ -15,14 +15,23 @@ export default function Admin({ token, onToggleSidebar }) {
     fetch(apiUrl('/admin/stats'), {
       headers: { Authorization: `Bearer ${token}` },
     })
-      .then((res) => res.json())
-      .then((data) => setStats(data))
+      .then(async (res) => {
+        if (res.status === 401 || res.status === 403) {
+          setMessage('Error: Admin session expired or unauthorized for this backend. Please Sign Out and log in again as Admin.');
+          return null;
+        }
+        if (!res.ok) return null;
+        return res.json();
+      })
+      .then((data) => {
+        if (data) setStats(data);
+      })
       .catch((err) => console.error(err));
 
     fetch(apiUrl('/admin/documents'), {
       headers: { Authorization: `Bearer ${token}` },
     })
-      .then((res) => res.json())
+      .then((res) => (res.ok ? res.json() : []))
       .then((data) => {
         if (Array.isArray(data)) setDocuments(data);
       })
@@ -55,8 +64,19 @@ export default function Admin({ token, onToggleSidebar }) {
         headers: { Authorization: `Bearer ${token}` },
         body: formData,
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.detail || 'Upload failed');
+      const rawText = await res.text();
+      let data = {};
+      try {
+        data = rawText ? JSON.parse(rawText) : {};
+      } catch {
+        data = {};
+      }
+      if (res.status === 401 || res.status === 403) {
+        throw new Error(data.detail || 'Admin session expired or unauthorized. Please Sign Out and log back in.');
+      }
+      if (!res.ok) {
+        throw new Error(data.detail || `Upload failed (HTTP ${res.status}). If using Render Free tier, wait 30s for server wake-up and retry.`);
+      }
       setMessage('PDF uploaded successfully! Ingestion is in progress.');
       setFile(null);
       e.target.reset();

@@ -13,10 +13,13 @@ router = APIRouter(prefix="/admin", tags=["admin"])
 
 
 def background_ingest_task(doc_id: int, file_path: str):
-   
     db = SessionLocal()
     try:
         process_pdf(doc_id, file_path, db)
+    except Exception as exc:
+        import traceback
+        print(f"Background ingestion failed for document {doc_id} ({file_path}): {exc}")
+        traceback.print_exc()
     finally:
         db.close()
 
@@ -37,8 +40,9 @@ def upload_document(
 
     MAX_FILE_SIZE = 25 * 1024 * 1024  # 25 MB limit
 
-    header = file.file.read(5)
-    if header != b"%PDF-":
+    # Scan first 1024 bytes per PDF spec in case of leading BOM/whitespace
+    header = file.file.read(1024)
+    if b"%PDF-" not in header:
         raise HTTPException(status_code=400, detail="Invalid file: must be a valid PDF document with %PDF- header")
 
     file.file.seek(0, os.SEEK_END)

@@ -38,7 +38,7 @@ def get_ocr_engine():
         config = read_yaml(str(root_dir / 'config.yaml'))
         config['Rec']['model_path'] = rec_path
         config['Rec']['keys_path'] = dict_path
-        config['Rec']['rec_batch_num'] = 16
+        config['Rec']['rec_batch_num'] = 4
 
         engine = RapidOCR()
         engine.text_recognizer = TextRecognizer(config['Rec'])
@@ -108,9 +108,11 @@ def ocr_page(page) -> str:
         return ""
 
     try:
-        pix = page.get_pixmap(dpi=200)
+        pix = page.get_pixmap(dpi=150)
         img_bytes = pix.tobytes("png")
+        pix = None
         result, _ = engine(img_bytes)
+        img_bytes = None
         if not result:
             return ""
 
@@ -165,6 +167,7 @@ def process_pdf(doc_id: int, file_path: str, db: Session):
     if not doc_record:
         return
 
+    pdf = None
     try:
         pdf = pymupdf.open(file_path)
         doc_record.page_count = len(pdf)
@@ -222,16 +225,14 @@ def process_pdf(doc_id: int, file_path: str, db: Session):
                 ))
                 chunk_counter += 1
 
-        #
-        for b_start in range(0, len(batch_ids), 50):
-            b_end = b_start + 50
+        for b_start in range(0, len(batch_ids), 16):
+            b_end = b_start + 16
             collection.add(
                 ids=batch_ids[b_start:b_end],
                 documents=batch_docs[b_start:b_end],
                 metadatas=batch_metas[b_start:b_end],
             )
 
-       
         db.add_all(chunk_entries)
         doc_record.status = "ready"
         db.commit()
@@ -239,6 +240,12 @@ def process_pdf(doc_id: int, file_path: str, db: Session):
         doc_record.status = "failed"
         db.commit()
         raise e
+    finally:
+        if pdf is not None:
+            try:
+                pdf.close()
+            except Exception:
+                pass
 
 
 def delete_document_vectors(doc_id: int, db: Session):
