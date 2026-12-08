@@ -106,7 +106,9 @@ def _embed_texts(texts: list[str]) -> list[list[float]]:
     from chromadb.utils.embedding_functions.onnx_mini_lm_l6_v2 import ONNXMiniLM_L6_V2
 
     if _local_ef is None:
-        _local_ef = ONNXMiniLM_L6_V2()
+        ef = ONNXMiniLM_L6_V2()
+        ef._download_model_if_not_exists()
+        _local_ef = ef
 
     out = []
     for i in range(0, len(texts), 2):
