@@ -2,35 +2,35 @@
   "rewrites": [
     {
       "source": "/auth",
-      "destination": "https://vaani-nqbj.onrender.com/auth"
+      "destination": "https://vaani-4hod.onrender.com/auth"
     },
     {
       "source": "/auth/:path*",
-      "destination": "https://vaani-nqbj.onrender.com/auth/:path*"
+      "destination": "https://vaani-4hod.onrender.com/auth/:path*"
     },
     {
       "source": "/chats",
-      "destination": "https://vaani-nqbj.onrender.com/chats"
+      "destination": "https://vaani-4hod.onrender.com/chats"
     },
     {
       "source": "/chats/:path*",
-      "destination": "https://vaani-nqbj.onrender.com/chats/:path*"
+      "destination": "https://vaani-4hod.onrender.com/chats/:path*"
     },
     {
       "source": "/messages/:path*",
-      "destination": "https://vaani-nqbj.onrender.com/messages/:path*"
+      "destination": "https://vaani-4hod.onrender.com/messages/:path*"
     },
     {
       "source": "/admin",
-      "destination": "https://vaani-nqbj.onrender.com/admin"
+      "destination": "https://vaani-4hod.onrender.com/admin"
     },
     {
       "source": "/admin/:path*",
-      "destination": "https://vaani-nqbj.onrender.com/admin/:path*"
+      "destination": "https://vaani-4hod.onrender.com/admin/:path*"
     },
     {
       "source": "/uploads/:path*",
-      "destination": "https://vaani-nqbj.onrender.com/uploads/:path*"
+      "destination": "https://vaani-4hod.onrender.com/uploads/:path*"
     },
     {
       "source": "/(.*)",

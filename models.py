@@ -1,10 +1,30 @@
 import os
 from datetime import datetime
+from dotenv import load_dotenv
 from sqlalchemy import create_engine, Column, Integer, String, Text, DateTime, ForeignKey
 from sqlalchemy.orm import declarative_base, sessionmaker
 
-DATA_DIR = os.getenv("DATA_DIR", ".")
-os.makedirs(DATA_DIR, exist_ok=True)
+load_dotenv()
+
+
+def _resolve_data_dir() -> str:
+    """Resolve DATA_DIR and fall back to '.' if the configured directory is not writable."""
+    configured = (os.getenv("DATA_DIR", ".") or ".").strip() or "."
+    try:
+        os.makedirs(configured, exist_ok=True)
+        if os.path.abspath(configured) != os.path.abspath("."):
+            probe_path = os.path.join(configured, ".write_test")
+            with open(probe_path, "w") as probe:
+                probe.write("ok")
+            os.remove(probe_path)
+        return configured
+    except OSError as exc:
+        print(f"Warning: DATA_DIR '{configured}' is not writable ({exc}); falling back to '.'")
+        os.makedirs(".", exist_ok=True)
+        return "."
+
+
+DATA_DIR = _resolve_data_dir()
 DATABASE_URL = os.getenv("DATABASE_URL", f"sqlite:///{os.path.join(DATA_DIR, 'app.db')}")
 
 

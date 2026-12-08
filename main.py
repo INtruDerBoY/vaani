@@ -2,7 +2,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 import os
 from dotenv import load_dotenv
-from models import init_db
+from models import DATA_DIR, init_db
 import auth
 import rag
 import admin
@@ -49,7 +49,7 @@ app.include_router(rag.router)
 app.include_router(admin.router)
 
 from fastapi.staticfiles import StaticFiles
-upload_dir = os.path.join(os.getenv("DATA_DIR", "."), "uploads")
+upload_dir = os.path.join(DATA_DIR, "uploads")
 os.makedirs(upload_dir, exist_ok=True)
 app.mount("/uploads", StaticFiles(directory=upload_dir), name="uploads")
 

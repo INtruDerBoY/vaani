@@ -4,9 +4,8 @@ from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, HTTPExcepti
 from sqlalchemy.orm import Session
 from auth import require_admin
 from ingest import delete_document_vectors, process_pdf
-from models import Chunk, Document, Feedback, Message, SessionLocal, User, get_db
+from models import Chunk, DATA_DIR, Document, Feedback, Message, SessionLocal, User, get_db
 
-DATA_DIR = os.getenv("DATA_DIR", ".")
 UPLOAD_DIR = os.path.join(DATA_DIR, "uploads")
 os.makedirs(UPLOAD_DIR, exist_ok=True)
 

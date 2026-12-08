@@ -3,10 +3,9 @@ import re
 import pymupdf
 import chromadb
 from sqlalchemy.orm import Session
-from models import Document, Chunk
+from models import DATA_DIR, Document, Chunk
 
 
-DATA_DIR = os.getenv("DATA_DIR", ".")
 CHROMA_DIR = os.path.join(DATA_DIR, "chroma_db")
 os.makedirs(CHROMA_DIR, exist_ok=True)
 
