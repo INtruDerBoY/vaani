@@ -1,0 +1,41 @@
+# Environment variables & secrets
+.env
+.env.*
+!.env.example
+
+# Python virtual environments & bytecode
+myenv/
+venv/
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+
+# Databases, vector index & uploaded PDFs
+app.db
+app.db-*
+*.sqlite
+*.sqlite3
+chroma_db/
+uploads/
+
+# Node.js / React / Vite frontend
+node_modules/
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+*.local
+
+# Logs & temporary files
+*.log
+npm-debug.log*
+~$*.docx
+
+# IDE & OS files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini

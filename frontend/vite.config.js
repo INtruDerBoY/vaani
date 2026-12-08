@@ -1,0 +1,22 @@
+import { defineConfig } from 'vite';
+import react from '@vitejs/plugin-react';
+
+export default defineConfig({
+  plugins: [react()],
+  server: {
+    port: 5173,
+    allowedHosts: [
+      'renderer-shirt-chihuahua.ngrok-free.dev',
+      '.ngrok-free.dev',
+      '.ngrok.app',
+      '.ngrok-free.app',
+    ],
+    proxy: {
+      '/auth': 'http://127.0.0.1:8000',
+      '/chats': 'http://127.0.0.1:8000',
+      '/messages': 'http://127.0.0.1:8000',
+      '/admin': 'http://127.0.0.1:8000',
+      '/uploads': 'http://127.0.0.1:8000',
+    },
+  },
+});

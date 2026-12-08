@@ -1,0 +1,296 @@
+import os
+import re
+import pymupdf
+import chromadb
+from sqlalchemy.orm import Session
+from models import Document, Chunk
+
+
+chroma_client = chromadb.PersistentClient(path="./chroma_db")
+collection = chroma_client.get_or_create_collection(
+    name="college_docs",
+    metadata={"hnsw:space": "cosine"}
+)
+
+CHUNK_SIZE = 1800  
+CHUNK_OVERLAP = 250  
+
+_ocr_engine = None
+
+
+def get_ocr_engine():
+    """Lazy-load RapidOCR configured with Hindi/Devanagari model."""
+    global _ocr_engine
+    if _ocr_engine is not None:
+        return _ocr_engine if _ocr_engine is not False else None
+
+    try:
+        from huggingface_hub import hf_hub_download
+        from rapidocr_onnxruntime.rapid_ocr_api import RapidOCR, root_dir, read_yaml
+        from rapidocr_onnxruntime.ch_ppocr_v3_rec import TextRecognizer
+
+        rec_path = hf_hub_download('monkt/paddleocr-onnx', 'languages/hindi/rec.onnx')
+        dict_path = hf_hub_download('monkt/paddleocr-onnx', 'languages/hindi/dict.txt')
+
+        config = read_yaml(str(root_dir / 'config.yaml'))
+        config['Rec']['model_path'] = rec_path
+        config['Rec']['keys_path'] = dict_path
+        config['Rec']['rec_batch_num'] = 16
+
+        engine = RapidOCR()
+        engine.text_recognizer = TextRecognizer(config['Rec'])
+        _ocr_engine = engine
+        return _ocr_engine
+    except Exception as e:
+        print(f"Warning: OCR engine initialization error: {e}")
+        _ocr_engine = False
+        return None
+
+
+def clean_text(text: str) -> str:
+    """Normalize line breaks and clean replacement characters."""
+    if not text:
+        return ""
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    text = text.replace("\ufffd", "-")
+    text = re.sub(r"[ \t]+", " ", text)
+    text = re.sub(r"\n\s*\n+", "\n\n", text)
+
+    
+    corrections = [
+        (r'छाञों\s*दारा', 'छात्रों द्वारा '),
+        (r'आवेदन\s*पऋ', 'आवेदन पत्र '),
+        (r'हई\s*कापी', 'हार्डकापी '),
+        (r'ाड\s*िसत[मब]*[बर]*[ऋ२६26]*', '15 सितम्बर 2026 '),
+        (r'से\s*ऋड\s*अ[वट]+ूबर[२2\s]*तक', 'से 15 अक्टूबर 2026 तक'),
+        (r'5\s*िसत[मब]*[बर]*\s*202\s*से\s*29\s*अ[कटव]+ूबर\s*[२2026]+तक', '15 सितम्बर 2026 से 25 अक्टूबर 2026 तक'),
+        (r'२02६|२२६|२0२६', '2026'),
+        (r'२02७|२२७', '2027'),
+    ]
+    for pattern, repl in corrections:
+        text = re.sub(pattern, repl, text)
+
+    return text.strip()
+
+
+def needs_ocr(page, raw_text: str) -> bool:
+    """Detects if a PDF page is scanned or contains corrupted/mojibake text needing OCR."""
+    clean = clean_text(raw_text)
+    has_images = len(page.get_images()) > 0
+    if not has_images:
+        return len(clean) < 20
+
+   
+    if len(clean) < 40:
+        return True
+
+   
+    symbol_count = len(re.findall(r'[^a-zA-Z\u0900-\u097F0-9\s,\.\-:\(\)/]', clean))
+    symbol_ratio = symbol_count / max(len(clean), 1)
+    devanagari_count = len(re.findall(r'[\u0900-\u097F]', clean))
+
+    
+    if symbol_ratio > 0.05:
+        return True
+    if devanagari_count == 0 and symbol_ratio > 0.03:
+        return True
+
+    return False
+
+
+def ocr_page(page) -> str:
+    """Performs OCR on a PDF page using RapidOCR with Hindi/multilingual model."""
+    engine = get_ocr_engine()
+    if not engine:
+        return ""
+
+    try:
+        pix = page.get_pixmap(dpi=200)
+        img_bytes = pix.tobytes("png")
+        result, _ = engine(img_bytes)
+        if not result:
+            return ""
+
+        lines = []
+        for r in result:
+            try:
+                score = float(r[2])
+            except (ValueError, TypeError):
+                score = 1.0
+            if score >= 0.25 and r[1] and r[1].strip():
+                lines.append(r[1].strip())
+        return "\n".join(lines).strip()
+    except Exception as e:
+        print(f"OCR failed on page {page.number + 1}: {e}")
+        return ""
+
+
+def extract_page_text(page) -> str:
+    """Extracts text from a page using native extraction with OCR fallback."""
+    raw_text = page.get_text()
+    if needs_ocr(page, raw_text):
+        ocr_text = ocr_page(page)
+        if ocr_text and len(ocr_text) > 40:
+            return clean_text(ocr_text)
+    return clean_text(raw_text)
+
+
+
+
+def chunk_text(text: str, chunk_size: int = CHUNK_SIZE, overlap: int = CHUNK_OVERLAP) -> list[str]:
+    """Preserves full pages when reasonably sized (<=2200 chars), or uses sliding window for very long pages."""
+    cleaned = text.strip()
+    if not cleaned:
+        return []
+    if len(cleaned) <= 2200:
+        return [cleaned]
+
+    chunks = []
+    start = 0
+    while start < len(cleaned):
+        end = start + chunk_size
+        chunk = cleaned[start:end].strip()
+        if chunk:
+            chunks.append(chunk)
+        start += (chunk_size - overlap)
+    return chunks
+
+
+def process_pdf(doc_id: int, file_path: str, db: Session):
+    """Extracts text page-by-page (with Hindi OCR when needed), chunks it, and saves vectors to ChromaDB."""
+    doc_record = db.query(Document).filter(Document.id == doc_id).first()
+    if not doc_record:
+        return
+
+    try:
+        pdf = pymupdf.open(file_path)
+        doc_record.page_count = len(pdf)
+        doc_record.status = "processing"
+        db.commit()
+
+        chunk_counter = 0
+        current_section = doc_record.category or "General"
+
+        batch_ids = []
+        batch_docs = []
+        batch_metas = []
+        chunk_entries = []
+
+        for page_index in range(len(pdf)):
+            page_number = page_index + 1
+            page = pdf[page_index]
+            page_text = extract_page_text(page)
+
+            if not page_text:
+                continue
+
+           
+            domain_match = re.search(r"(Domain\s+\d+:[^\n]+|Domain\s+\d+[^\n]+)", page_text)
+            if domain_match:
+                current_section = domain_match.group(1).strip()
+            sec_match = re.search(r"(\d+\.\d+\s+[^\n]+)", page_text)
+            page_title = sec_match.group(1).strip() if sec_match else current_section
+
+            page_chunks = chunk_text(page_text)
+            for chunk_content in page_chunks:
+                vector_id = f"doc_{doc_id}_p{page_number}_c{chunk_counter}"
+
+               
+                indexed_content = f"[{doc_record.filename}, Page {page_number}]: {chunk_content}"
+
+                batch_ids.append(vector_id)
+                batch_docs.append(indexed_content)
+                batch_metas.append({
+                    "document_id": doc_id,
+                    "document_name": doc_record.filename,
+                    "category": doc_record.category or "General",
+                    "department": doc_record.department or "All",
+                    "year": str(doc_record.year or "All"),
+                    "page": page_number,
+                    "section": page_title[:100],
+                })
+
+                chunk_entries.append(Chunk(
+                    document_id=doc_id,
+                    page_number=page_number,
+                    section_title=page_title[:100],
+                    chunk_index=chunk_counter,
+                    vector_id=vector_id,
+                ))
+                chunk_counter += 1
+
+        #
+        for b_start in range(0, len(batch_ids), 50):
+            b_end = b_start + 50
+            collection.add(
+                ids=batch_ids[b_start:b_end],
+                documents=batch_docs[b_start:b_end],
+                metadatas=batch_metas[b_start:b_end],
+            )
+
+       
+        db.add_all(chunk_entries)
+        doc_record.status = "ready"
+        db.commit()
+    except Exception as e:
+        doc_record.status = "failed"
+        db.commit()
+        raise e
+
+
+def delete_document_vectors(doc_id: int, db: Session):
+    """Removes chunks from ChromaDB and SQLite."""
+    try:
+        collection.delete(where={"document_id": doc_id})
+    except Exception:
+        pass
+    db.query(Chunk).filter(Chunk.document_id == doc_id).delete()
+    db.commit()
+
+
+def query_similar_chunks(queries, n_results: int = 5, category: str = None):
+    """Returns top-k matching chunks for one or multiple search queries, deduplicated and sorted by distance."""
+    if isinstance(queries, str):
+        queries = [queries]
+
+    where_filter = {"category": category} if category else None
+
+    matches_by_id = {}
+
+    for q in queries:
+        if not q or not q.strip():
+            continue
+        try:
+            results = collection.query(
+                query_texts=[q.strip()],
+                n_results=n_results,
+                where=where_filter
+            )
+            docs = results.get("documents", [[]])[0]
+            metas = results.get("metadatas", [[]])[0]
+            ids = results.get("ids", [[]])[0]
+            distances = results.get("distances", [[]])[0] if "distances" in results and results["distances"] else []
+
+            for i, doc_id in enumerate(ids):
+                dist = distances[i] if i < len(distances) else 0.0
+                if doc_id not in matches_by_id or dist < matches_by_id[doc_id]["distance"]:
+                    matches_by_id[doc_id] = {
+                        "id": doc_id,
+                        "document": docs[i],
+                        "metadata": metas[i],
+                        "distance": dist
+                    }
+        except Exception as e:
+            print(f"Error querying ChromaDB for query '{q}': {e}")
+            continue
+
+    all_matches = list(matches_by_id.values())
+    all_matches.sort(key=lambda x: x["distance"])
+    top_matches = all_matches[:n_results]
+
+    return {
+        "documents": [[m["document"] for m in top_matches]],
+        "metadatas": [[m["metadata"] for m in top_matches]],
+        "distances": [[m["distance"] for m in top_matches]],
+        "ids": [[m["id"] for m in top_matches]]
+    }
