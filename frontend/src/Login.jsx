@@ -99,16 +99,6 @@ export default function Login({ onLogin }) {
             />
           </div>
 
-          {isRegister && (
-            <div className="form-group">
-              <label>Role</label>
-              <select value={role} onChange={(e) => setRole(e.target.value)}>
-                <option value="student">Student</option>
-                <option value="admin">Admin / Staff</option>
-              </select>
-            </div>
-          )}
-
           <button
             type="submit"
             className="btn-primary"

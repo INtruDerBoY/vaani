@@ -6,7 +6,11 @@ from sqlalchemy.orm import Session
 from models import Document, Chunk
 
 
-chroma_client = chromadb.PersistentClient(path="./chroma_db")
+DATA_DIR = os.getenv("DATA_DIR", ".")
+CHROMA_DIR = os.path.join(DATA_DIR, "chroma_db")
+os.makedirs(CHROMA_DIR, exist_ok=True)
+
+chroma_client = chromadb.PersistentClient(path=CHROMA_DIR)
 collection = chroma_client.get_or_create_collection(
     name="college_docs",
     metadata={"hnsw:space": "cosine"}

@@ -84,13 +84,12 @@ def register(req: RegisterRequest, db: Session = Depends(get_db)):
     if db.query(User).filter(User.email == email).first():
         raise HTTPException(status_code=400, detail="Email already registered")
 
-    assigned_role = req.role.strip().lower() if req.role and req.role.strip().lower() in ["student", "admin"] else "student"
-
+    # Security: Public self-registration is restricted to student accounts only
     user = User(
         name=req.name.strip(),
         email=email,
         password_hash=hash_password(req.password),
-        role=assigned_role,
+        role="student",
     )
     db.add(user)
     db.commit()
@@ -120,3 +119,28 @@ def get_me(current_user: User = Depends(get_current_user)):
         "role": current_user.role,
         "created_at": current_user.created_at,
     }
+
+
+def seed_admin_from_env():
+    """Creates or promotes an admin user on startup if ADMIN_EMAIL & ADMIN_PASSWORD are set."""
+    admin_email = (os.getenv("ADMIN_EMAIL") or "").strip().lower()
+    admin_password = os.getenv("ADMIN_PASSWORD") or ""
+    admin_name = (os.getenv("ADMIN_NAME") or "Campus Admin").strip()
+    if not admin_email or not admin_password:
+        return
+
+    from models import SessionLocal
+    db = SessionLocal()
+    try:
+        user = db.query(User).filter(User.email == admin_email).first()
+        if not user:
+            user = User(
+                name=admin_name,
+                email=admin_email,
+                password_hash=hash_password(admin_password),
+                role="admin",
+            )
+            db.add(user)
+            db.commit()
+    finally:
+        db.close()

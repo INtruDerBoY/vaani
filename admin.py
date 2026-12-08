@@ -6,7 +6,8 @@ from auth import require_admin
 from ingest import delete_document_vectors, process_pdf
 from models import Chunk, Document, Feedback, Message, SessionLocal, User, get_db
 
-UPLOAD_DIR = "./uploads"
+DATA_DIR = os.getenv("DATA_DIR", ".")
+UPLOAD_DIR = os.path.join(DATA_DIR, "uploads")
 os.makedirs(UPLOAD_DIR, exist_ok=True)
 
 router = APIRouter(prefix="/admin", tags=["admin"])

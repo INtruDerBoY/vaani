@@ -1,5 +1,6 @@
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+import os
 from dotenv import load_dotenv
 from models import init_db
 import auth
@@ -11,22 +12,28 @@ load_dotenv()
 
 
 init_db()
+auth.seed_admin_from_env()
 
 app = FastAPI(title="CSJMU Vaani API")
 
+allowed_origins = [
+    "http://localhost:5173",
+    "http://127.0.0.1:5173",
+    "http://localhost:3000",
+    "http://127.0.0.1:3000",
+    "http://localhost:8000",
+    "http://127.0.0.1:8000",
+    "https://renderer-shirt-chihuahua.ngrok-free.dev",
+    "http://renderer-shirt-chihuahua.ngrok-free.dev",
+]
+frontend_url = os.getenv("FRONTEND_URL", "").strip().rstrip("/")
+if frontend_url:
+    allowed_origins.append(frontend_url)
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "http://localhost:5173",
-        "http://127.0.0.1:5173",
-        "http://localhost:3000",
-        "http://127.0.0.1:3000",
-        "http://localhost:8000",
-        "http://127.0.0.1:8000",
-        "https://renderer-shirt-chihuahua.ngrok-free.dev",
-        "http://renderer-shirt-chihuahua.ngrok-free.dev",
-    ],
-    allow_origin_regex=r"^https?://.*\.ngrok-free\.(dev|app)$",
+    allow_origins=allowed_origins,
+    allow_origin_regex=r"^https?://(.*\.ngrok-free\.(dev|app)|.*\.vercel\.app)$",
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -41,10 +48,10 @@ app.include_router(rag.router)
 
 app.include_router(admin.router)
 
-import os
 from fastapi.staticfiles import StaticFiles
-os.makedirs("uploads", exist_ok=True)
-app.mount("/uploads", StaticFiles(directory="uploads"), name="uploads")
+upload_dir = os.path.join(os.getenv("DATA_DIR", "."), "uploads")
+os.makedirs(upload_dir, exist_ok=True)
+app.mount("/uploads", StaticFiles(directory=upload_dir), name="uploads")
 
 
 @app.get("/")
