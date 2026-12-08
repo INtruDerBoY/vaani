@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
+import { apiUrl } from './api.js';
 
 // Formatter to render bold, italic, code, and document citations cleanly
 function parseInlineFormatting(str) {
@@ -174,7 +175,7 @@ export default function Chat({
       setMessages([]);
       return;
     }
-    fetch(`/chats/${chatId}/messages`, {
+    fetch(apiUrl(`/chats/${chatId}/messages`), {
       headers: { Authorization: `Bearer ${token}` },
     })
       .then((res) => res.json())
@@ -206,7 +207,7 @@ export default function Chat({
         throw new Error('Could not connect to chat session. Please wait a moment and try again.');
       }
 
-      const res = await fetch(`/chats/${targetChatId}/ask`, {
+      const res = await fetch(apiUrl(`/chats/${targetChatId}/ask`), {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -245,7 +246,7 @@ export default function Chat({
 
   const handleFeedback = async (messageId, rating) => {
     try {
-      await fetch(`/messages/${messageId}/feedback`, {
+      await fetch(apiUrl(`/messages/${messageId}/feedback`), {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -402,7 +403,7 @@ export default function Chat({
             </p>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 14 }}>
               <a
-                href={`/${selectedCitation.document}#page=${selectedCitation.page}`}
+                href={apiUrl(`/uploads/${encodeURIComponent(selectedCitation.document)}#page=${selectedCitation.page}`)}
                 target="_blank"
                 rel="noreferrer"
                 className="btn-primary"

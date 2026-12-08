@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react';
+import { apiUrl } from './api.js';
 
 export default function Admin({ token, onToggleSidebar }) {
   const [stats, setStats] = useState(null);
@@ -11,14 +12,14 @@ export default function Admin({ token, onToggleSidebar }) {
   const [message, setMessage] = useState('');
 
   const loadData = () => {
-    fetch('/admin/stats', {
+    fetch(apiUrl('/admin/stats'), {
       headers: { Authorization: `Bearer ${token}` },
     })
       .then((res) => res.json())
       .then((data) => setStats(data))
       .catch((err) => console.error(err));
 
-    fetch('/admin/documents', {
+    fetch(apiUrl('/admin/documents'), {
       headers: { Authorization: `Bearer ${token}` },
     })
       .then((res) => res.json())
@@ -49,7 +50,7 @@ export default function Admin({ token, onToggleSidebar }) {
     formData.append('year', year);
 
     try {
-      const res = await fetch('/admin/documents', {
+      const res = await fetch(apiUrl('/admin/documents'), {
         method: 'POST',
         headers: { Authorization: `Bearer ${token}` },
         body: formData,
@@ -70,7 +71,7 @@ export default function Admin({ token, onToggleSidebar }) {
   const handleDelete = async (docId) => {
     if (!window.confirm('Delete this document and all its indexed vectors?')) return;
     try {
-      const res = await fetch(`/admin/documents/${docId}`, {
+      const res = await fetch(apiUrl(`/admin/documents/${docId}`), {
         method: 'DELETE',
         headers: { Authorization: `Bearer ${token}` },
       });
@@ -224,7 +225,7 @@ export default function Admin({ token, onToggleSidebar }) {
                     </td>
                     <td style={{ display: 'flex', gap: 6 }}>
                       <a
-                        href={`/${d.filename}`}
+                        href={apiUrl(`/uploads/${encodeURIComponent(d.filename)}`)}
                         target="_blank"
                         rel="noreferrer"
                         className="btn-secondary"

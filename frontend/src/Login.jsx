@@ -1,4 +1,5 @@
 import React, { useState } from 'react';
+import { apiUrl } from './api.js';
 
 export default function Login({ onLogin }) {
   const [isRegister, setIsRegister] = useState(false);
@@ -16,7 +17,7 @@ export default function Login({ onLogin }) {
 
     try {
       if (isRegister) {
-        const regRes = await fetch('/auth/register', {
+        const regRes = await fetch(apiUrl('/auth/register'), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ name, email, password, role }),
@@ -26,7 +27,7 @@ export default function Login({ onLogin }) {
       }
 
       // Perform login
-      const loginRes = await fetch('/auth/login', {
+      const loginRes = await fetch(apiUrl('/auth/login'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ email, password }),
@@ -35,7 +36,7 @@ export default function Login({ onLogin }) {
       if (!loginRes.ok) throw new Error(loginData.detail || 'Login failed');
 
       // Fetch user profile
-      const meRes = await fetch('/auth/me', {
+      const meRes = await fetch(apiUrl('/auth/me'), {
         headers: { Authorization: `Bearer ${loginData.access_token}` },
       });
       const meData = await meRes.json();

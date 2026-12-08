@@ -1,8 +1,16 @@
 {
   "rewrites": [
     {
+      "source": "/auth",
+      "destination": "https://vaani-nqbj.onrender.com/auth"
+    },
+    {
       "source": "/auth/:path*",
       "destination": "https://vaani-nqbj.onrender.com/auth/:path*"
+    },
+    {
+      "source": "/chats",
+      "destination": "https://vaani-nqbj.onrender.com/chats"
     },
     {
       "source": "/chats/:path*",
@@ -11,6 +19,10 @@
     {
       "source": "/messages/:path*",
       "destination": "https://vaani-nqbj.onrender.com/messages/:path*"
+    },
+    {
+      "source": "/admin",
+      "destination": "https://vaani-nqbj.onrender.com/admin"
     },
     {
       "source": "/admin/:path*",

@@ -3,6 +3,7 @@ import Login from './Login.jsx';
 import Sidebar from './Sidebar.jsx';
 import Chat from './Chat.jsx';
 import Admin from './Admin.jsx';
+import { apiUrl } from './api.js';
 
 function safeParseUser() {
   try {
@@ -24,27 +25,33 @@ export default function App() {
   const [isSidebarOpen, setIsSidebarOpen] = useState(false);
   const creatingChatRef = useRef(false);
 
-  // Load user profile if token exists
+  // Load user profile if token exists (only log out on explicit 401 Unauthorized)
   useEffect(() => {
     if (!token) return;
-    fetch('/auth/me', {
+    fetch(apiUrl('/auth/me'), {
       headers: { Authorization: `Bearer ${token}` },
     })
       .then((res) => {
-        if (!res.ok) throw new Error('Session expired');
+        if (res.status === 401) {
+          handleLogout();
+          return null;
+        }
+        if (!res.ok) return null;
         return res.json();
       })
       .then((data) => {
-        setUser(data);
-        localStorage.setItem('user', JSON.stringify(data));
+        if (data?.id) {
+          setUser(data);
+          localStorage.setItem('user', JSON.stringify(data));
+        }
       })
-      .catch(() => handleLogout());
+      .catch((err) => console.error('Profile check error:', err));
   }, [token]);
 
   // Load chat conversations
   const loadChats = () => {
     if (!token) return;
-    fetch('/chats', {
+    fetch(apiUrl('/chats'), {
       headers: { Authorization: `Bearer ${token}` },
     })
       .then((res) => {
@@ -97,7 +104,7 @@ export default function App() {
     if (!token || creatingChatRef.current) return null;
     creatingChatRef.current = true;
     try {
-      const res = await fetch('/chats', {
+      const res = await fetch(apiUrl('/chats'), {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -129,7 +136,7 @@ export default function App() {
 
   const handleDeleteChat = async (id) => {
     try {
-      await fetch(`/chats/${id}`, {
+      await fetch(apiUrl(`/chats/${id}`), {
         method: 'DELETE',
         headers: { Authorization: `Bearer ${token}` },
       });
