@@ -177,6 +177,7 @@ def clean_text(text: str) -> str:
     corrections = [
         (r'छा[ञघ]ों\s*दारा', 'छात्रों द्वारा '),
         (r'कानवीनीकरण', 'का नवीनीकरण'),
+        (r'नवीनीकरण(?=\S)', 'नवीनीकरण '),
         (r'आवेदन\s*पऋ', 'आवेदन पत्र '),
         (r'ह[ईा]+ई?\s*कापी', 'हार्डकापी '),
         (r'ि?सत[मब]*बर', 'सितम्बर'),
@@ -444,6 +445,10 @@ def query_similar_chunks(queries, n_results: int = 10, category: str = None):
 
     # Separate ASCII/English-heavy queries from pure-Devanagari queries so [UNK] collisions
     # in English-only MiniLM embeddings don't falsely outrank real semantic matches.
+    query_tokens = set()
+    for q in queries:
+        query_tokens.update(_tokenize_for_match(q))
+
     try:
         q_embeddings = _embed_texts(queries)
     except Exception as e:
@@ -474,6 +479,15 @@ def query_similar_chunks(queries, n_results: int = 10, category: str = None):
                 dist = distances[i] if i < len(distances) else 0.0
                 # Mild penalty for pure-Devanagari embedding distances in MiniLM
                 adj_dist = dist + (0.12 if is_mostly_hindi else 0.0)
+                # Penalize Devanagari-heavy chunks matched purely via MiniLM [UNK] collisions with zero lexical/substring overlap
+                if query_tokens:
+                    doc_txt = docs[i] or ""
+                    if len(re.findall(r"[\u0900-\u097F]", doc_txt)) > len(re.findall(r"[A-Za-z]", doc_txt)):
+                        doc_lower = doc_txt.lower()
+                        has_tok = bool(query_tokens & _tokenize_for_match(doc_txt))
+                        has_sub = any(qt in doc_lower for qt in query_tokens if len(qt) >= 4)
+                        if not (has_tok or has_sub):
+                            adj_dist += 0.25
                 if doc_id not in matches_by_id or adj_dist < matches_by_id[doc_id]["distance"]:
                     matches_by_id[doc_id] = {
                         "id": doc_id,
@@ -487,10 +501,6 @@ def query_similar_chunks(queries, n_results: int = 10, category: str = None):
 
     # Also compute lexical matches across the filtered corpus so exact entities/terms
     # (names, dates, hostel names, codes) inside long chunks are never dropped.
-    query_tokens = set()
-    for q in queries:
-        query_tokens.update(_tokenize_for_match(q))
-
     if query_tokens:
         try:
             corpus = collection.get(where=where_filter, include=["documents", "metadatas"])
@@ -500,6 +510,10 @@ def query_similar_chunks(queries, n_results: int = 10, category: str = None):
             for cid, cdoc, cmeta in zip(c_ids, c_docs, c_metas):
                 doc_tokens = _tokenize_for_match(cdoc)
                 overlap = query_tokens & doc_tokens
+                if not overlap:
+                    doc_lower = (cdoc or "").lower()
+                    dev_q = [qt for qt in query_tokens if len(qt) >= 4 and re.search(r"[\u0900-\u097F]", qt)]
+                    overlap = {qt for qt in dev_q if qt in doc_lower}
                 if not overlap:
                     continue
                 lex_ratio = len(overlap) / max(len(query_tokens), 1)
@@ -520,6 +534,18 @@ def query_similar_chunks(queries, n_results: int = 10, category: str = None):
             print(f"Error in lexical corpus lookup: {e}")
 
     all_matches = list(matches_by_id.values())
+    # If the user is asking for a date/deadline/schedule, gently prioritize chunks containing dates/months
+    combined_q_lower = " ".join(queries).lower()
+    if re.search(r"\b(date|deadline|last|when|schedule|calendar)\b|तिथि|कब|अंतिम", combined_q_lower):
+        date_pat = re.compile(
+            r"(?:\b202[4-9]\b|january|february|march|april|may|june|july|august|september|october|november|december|"
+            r"जनवरी|फरवरी|मार्च|अप्रैल|मई|जून|जुलाई|अगस्त|सितम्बर|अक्टूबर|नवम्बर|दिसम्बर)",
+            re.IGNORECASE,
+        )
+        for m in all_matches:
+            if date_pat.search(m["document"] or ""):
+                m["distance"] = max(0.0, m["distance"] - 0.14)
+
     all_matches.sort(key=lambda x: x["distance"])
     top_matches = all_matches[:n_results]
 
