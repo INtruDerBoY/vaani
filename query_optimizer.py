@@ -89,8 +89,8 @@ def generate_bilingual_search_queries(question: str, chat_history: list, client:
                                 "content": (
                                     "You are a bilingual (English & Hindi) keyword optimizer for a college document retrieval system.\n"
                                     "Given the student's question and context, generate high-impact search keywords:\n"
-                                    "1. 'english_keywords': 3-7 concise English keywords resolving any pronouns or follow-up context (e.g. 'scholarship renewal last date 2026').\n"
-                                    "2. 'hindi_keywords': 3-7 concise Hindi Devanagari keywords for Hindi notices (e.g. 'छात्रवृत्ति नवीनीकरण अंतिम तिथि 2026').\n"
+                                    "1. 'english_keywords': 3-7 concise English keywords resolving any pronouns or follow-up context (e.g. 'scholarship renewal last date 2026', or 'scholarship disbursement fund transfer date' when asking when scholarship arrives).\n"
+                                    "2. 'hindi_keywords': 3-7 concise Hindi Devanagari keywords for Hindi notices (e.g. 'छात्रवृत्ति नवीनीकरण अंतिम तिथि 2026', or 'सामान्य वर्ग छात्रवृत्ति धनराशि अंतरण भुगतान तिथि').\n"
                                     "Output ONLY a JSON object with keys 'english_keywords' and 'hindi_keywords', nothing else."
                                 ),
                             },

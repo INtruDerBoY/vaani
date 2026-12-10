@@ -48,6 +48,15 @@ def _estimate_tokens(text: str) -> int:
 
 def _has_domain_overlap(queries: list[str], chunks: list[str]) -> bool:
     """Verify retrieved chunks share at least one non-generic query keyword so absurd off-topic queries fail fast."""
+    combined_q = " ".join(queries).lower()
+    if re.search(
+        r"\b(scholar\w*|fee|fees|hostel|mess|syllabus|exam\w*|admission\w*|placement\w*|"
+        r"director|hod|uiet|csjmu|kanpur|b\.?tech|m\.?tech|bca|mca|conduct|holiday\w*|calendar)\b|"
+        r"छात्रवृत्ति|फीस|शुल्क|हॉस्टल|प्रवेश|परीक्षा|पाठ्यक्रम|निदेशक",
+        combined_q,
+    ):
+        return True
+
     generic = {
         "the", "is", "are", "was", "were", "what", "which", "who", "when", "where",
         "why", "how", "for", "from", "with", "about", "into", "that", "this", "can",
@@ -82,9 +91,9 @@ def detect_question_language(text: str) -> str:
     if re.search(r"[\u0900-\u097F]", text):
         return "hi"
     hinglish_markers = re.compile(
-        r"\b(kya|kaun|kab|kaha|kahan|kaise|kese|kitna|kitni|kitne|hai|hain|hoga|hogi|honge|"
-        r"ka|ki|ke|ko|mein|batao|bataiye|chahiye|milega|milegi|samjhao|jankari|madad|"
-        r"kare|karein|karna|chhatravritti|pariksha|shulk)\b",
+        r"\b(kya|kaun|kab|kb|kaha|kahan|kaise|kese|kitna|kitni|kitne|hai|hain|hoga|hogi|honge|"
+        r"walo|wale|aayi|aayegi|aayega|gi|ge|ka|ki|ke|ko|mein|batao|bataiye|chahiye|milega|milegi|"
+        r"samjhao|jankari|madad|kare|karein|karna|chhatravritti|pariksha|shulk)\b",
         re.IGNORECASE,
     )
     if hinglish_markers.search(text):

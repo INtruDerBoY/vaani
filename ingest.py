@@ -1,7 +1,11 @@
 import ctypes
 import gc
+import json
 import os
 import re
+import subprocess
+import sys
+import tempfile
 import threading
 
 os.environ.setdefault("OMP_NUM_THREADS", "1")
@@ -10,8 +14,6 @@ os.environ.setdefault("MKL_NUM_THREADS", "1")
 os.environ.setdefault("NUMEXPR_NUM_THREADS", "1")
 os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
 
-import pymupdf
-import chromadb
 from sqlalchemy.orm import Session
 from models import DATA_DIR, Document, Chunk
 
@@ -55,18 +57,51 @@ os.makedirs(CHROMA_DIR, exist_ok=True)
 _GEMINI_KEY = (os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY") or "").strip()
 _COLLECTION_NAME = "college_docs_gemini" if _GEMINI_KEY else "college_docs"
 
-chroma_client = chromadb.PersistentClient(path=CHROMA_DIR)
-collection = chroma_client.get_or_create_collection(
-    name=_COLLECTION_NAME,
-    metadata={"hnsw:space": "cosine"},
-)
-
 CHUNK_SIZE = 1800
 CHUNK_OVERLAP = 250
 
+_chroma_client = None
+_collection = None
 _ocr_engine = None
 _local_ef = None
 _ingest_lock = threading.Lock()
+
+
+def _get_collection(refresh: bool = False):
+    """Lazily open ChromaDB PersistentClient so extract-only workers and idle servers avoid unnecessary RAM."""
+    global _chroma_client, _collection
+    import chromadb
+    if refresh and _chroma_client is not None:
+        try:
+            from chromadb.api.client import SharedSystemClient
+            SharedSystemClient.clear_system_cache()
+        except Exception:
+            pass
+        _chroma_client = None
+        _collection = None
+        _reclaim_memory()
+
+    if _collection is None:
+        _chroma_client = chromadb.PersistentClient(path=CHROMA_DIR)
+        _collection = _chroma_client.get_or_create_collection(
+            name=_COLLECTION_NAME,
+            metadata={"hnsw:space": "cosine"},
+        )
+    return _collection
+
+
+def _reset_chroma_client():
+    """Drop cached ChromaDB client/HNSW index in web process to free RAM and reload fresh vectors on next query."""
+    global _chroma_client, _collection
+    if _chroma_client is not None or _collection is not None:
+        _collection = None
+        _chroma_client = None
+        try:
+            from chromadb.api.client import SharedSystemClient
+            SharedSystemClient.clear_system_cache()
+        except Exception:
+            pass
+        _reclaim_memory()
 
 
 def _unload_ocr_engine():
@@ -176,18 +211,27 @@ def clean_text(text: str) -> str:
 
     corrections = [
         (r'छा[ञघ]ों\s*दारा', 'छात्रों द्वारा '),
+        (r'छा[ऋघधिवृ]{2,}[तिच]*|छा[घऋ][वध][िृ]त', 'छात्रवृत्ति'),
+        (r'सामा[यचन]+[\s]*वग[ी]?', 'सामान्य वर्ग'),
+        (r'धनर[ाि]*श[\s]*का?[\s]*अ[ंन]*तर[णर]', 'धनराशि का अंतरण'),
         (r'कानवीनीकरण', 'का नवीनीकरण'),
         (r'नवीनीकरण(?=\S)', 'नवीनीकरण '),
         (r'आवेदन\s*पऋ', 'आवेदन पत्र '),
         (r'ह[ईा]+ई?\s*कापी', 'हार्डकापी '),
         (r'ि?सत[मब]*बर', 'सितम्बर'),
         (r'अ[कटव]+ूबर', 'अक्टूबर'),
+        (r'ि?दस[मब]*बर|दसबर', 'दिसम्बर'),
+        (r'\b026\b|२026|226|2926', '2026'),
+        (r'२027|227|2927', '2027'),
         (r'(?:ाड|पड)\s*सितम्बर[0-9ऋ०॰\s]*से\s*ऋड?\s*अक्टूबर[0-9ऋ०॰\s]*तक', ' 15 सितम्बर 2026 से 15 अक्टूबर 2026 तक'),
         (r'(?:ाड|पड)\s*सितम्बर[ऋ0-9]*', ' 15 सितम्बर 2026 '),
         (r'से\s*ऋड?\s*अक्टूबर[0-9\s०॰]*तक', 'से 15 अक्टूबर 2026 तक'),
         (r'1?5\s*सितम्बर\s*202\d?\s*से\s*(?:29|23|25)\s*अक्टूबर\s*202[0-9०॰]*\s*तक', '15 सितम्बर 2026 से 25 अक्टूबर 2026 तक'),
-        (r'\b026\b|२026|226', '2026'),
-        (r'२027|227', '2027'),
+        (r'न1\s*दिसम्बर\s*2026\s*से\s*1\s*दिसम्बर\s*2026\s*तक|[ज़012]\s*दिसम्बर\s*2026\s*स[े]?\s*10\s*दिसम्बर\s*2026\s*तक', '01 दिसम्बर 2026 से 10 दिसम्बर 2026 तक'),
+        (r'ऋ2\s*धनराशि', '12 धनराशि'),
+        (r'ऋ6\s*जनवरी\s*2027\s*से\s*2[56]\s*जनवरी\s*2027\s*तक', '16 जनवरी 2027 से 25 जनवरी 2027 तक'),
+        (r'2[14]\s*दिसम्बर\s*202\d?\s*से\s*31?\s*दिसम्बर\s*2[07]26\s*तक', '21 दिसम्बर 2026 से 31 दिसम्बर 2026 तक'),
+        (r'2[27]\s*जनवरी\s*202[27]\s*से\s*3[14]?\s*जनवरी\s*2027\s*तक', '27 जनवरी 2027 से 31 जनवरी 2027 तक'),
     ]
     for pattern, repl in corrections:
         text = re.sub(pattern, repl, text)
@@ -227,6 +271,7 @@ def ocr_page(page) -> str:
         return ""
 
     try:
+        import pymupdf
         # OCR page in 3 overlapping horizontal strips capped at 960px so TextDetector RAM stays well under 512MB
         rect = page.rect
         h = rect.height
@@ -292,56 +337,50 @@ def chunk_text(text: str, chunk_size: int = CHUNK_SIZE, overlap: int = CHUNK_OVE
     return chunks
 
 
-def process_pdf(doc_id: int, file_path: str, db: Session):
-    """Extracts text page-by-page (with Hindi OCR when needed), chunks it, and saves vectors under sequential lock."""
-    with _ingest_lock:
-        doc_record = db.query(Document).filter(Document.id == doc_id).first()
-        if not doc_record:
-            return
+def extract_pdf_chunks_to_json(doc_id: int, file_path: str, out_json_path: str, db: Session):
+    """Phase 1 (extract-only): opens PDF, runs OCR if needed, chunks text, and saves intermediate JSON."""
+    import pymupdf
 
-        # Ensure embedding model is unloaded before OCR/PDF work so peak RAM stays well under 512MB
-        _unload_local_embedder()
+    doc_record = db.query(Document).filter(Document.id == doc_id).first()
+    if not doc_record:
+        raise ValueError(f"Document {doc_id} not found")
 
-        pdf = None
-        try:
-            pdf = pymupdf.open(file_path)
-            doc_record.page_count = len(pdf)
-            doc_record.status = "processing"
-            db.commit()
+    pdf = None
+    try:
+        pdf = pymupdf.open(file_path)
+        doc_record.page_count = len(pdf)
+        doc_record.status = "processing"
+        db.commit()
 
-            chunk_counter = 0
-            current_section = doc_record.category or "General"
+        chunk_counter = 0
+        current_section = doc_record.category or "General"
+        items = []
 
-            batch_ids = []
-            batch_docs = []
-            batch_metas = []
-            chunk_entries = []
+        for page_index in range(len(pdf)):
+            page_number = page_index + 1
+            page = pdf[page_index]
+            page_text = extract_page_text(page)
 
-            for page_index in range(len(pdf)):
-                page_number = page_index + 1
-                page = pdf[page_index]
-                page_text = extract_page_text(page)
+            if page_index % 5 == 4:
+                _reclaim_memory()
 
-                if page_index % 5 == 4:
-                    _reclaim_memory()
+            if not page_text:
+                continue
 
-                if not page_text:
-                    continue
+            domain_match = re.search(r"(Domain\s+\d+:[^\n]+|Domain\s+\d+[^\n]+)", page_text)
+            if domain_match:
+                current_section = domain_match.group(1).strip()
+            sec_match = re.search(r"(\d+\.\d+\s+[^\n]+)", page_text)
+            page_title = sec_match.group(1).strip() if sec_match else current_section
 
-                domain_match = re.search(r"(Domain\s+\d+:[^\n]+|Domain\s+\d+[^\n]+)", page_text)
-                if domain_match:
-                    current_section = domain_match.group(1).strip()
-                sec_match = re.search(r"(\d+\.\d+\s+[^\n]+)", page_text)
-                page_title = sec_match.group(1).strip() if sec_match else current_section
-
-                page_chunks = chunk_text(page_text)
-                for chunk_content in page_chunks:
-                    vector_id = f"doc_{doc_id}_p{page_number}_c{chunk_counter}"
-                    indexed_content = f"[{doc_record.filename}, Page {page_number}]: {chunk_content}"
-
-                    batch_ids.append(vector_id)
-                    batch_docs.append(indexed_content)
-                    batch_metas.append({
+            page_chunks = chunk_text(page_text)
+            for chunk_content in page_chunks:
+                vector_id = f"doc_{doc_id}_p{page_number}_c{chunk_counter}"
+                indexed_content = f"[{doc_record.filename}, Page {page_number}]: {chunk_content}"
+                items.append({
+                    "id": vector_id,
+                    "doc": indexed_content,
+                    "meta": {
                         "document_id": doc_id,
                         "document_name": doc_record.filename,
                         "category": doc_record.category or "General",
@@ -349,62 +388,121 @@ def process_pdf(doc_id: int, file_path: str, db: Session):
                         "year": str(doc_record.year or "All"),
                         "page": page_number,
                         "section": page_title[:100],
-                    })
+                    },
+                    "page_number": page_number,
+                    "section_title": page_title[:100],
+                    "chunk_index": chunk_counter,
+                })
+                chunk_counter += 1
 
-                    chunk_entries.append(Chunk(
-                        document_id=doc_id,
-                        page_number=page_number,
-                        section_title=page_title[:100],
-                        chunk_index=chunk_counter,
-                        vector_id=vector_id,
-                    ))
-                    chunk_counter += 1
+        with open(out_json_path, "w", encoding="utf-8") as f:
+            json.dump(items, f, ensure_ascii=False)
+    finally:
+        if pdf is not None:
+            try:
+                pdf.close()
+            except Exception:
+                pass
+        _unload_ocr_engine()
+        _reclaim_memory()
 
-            # Close PDF and unload OCR engine BEFORE loading embedding model
-            pdf.close()
-            pdf = None
-            _unload_ocr_engine()
 
-            # Embed in micro-batches using explicit low-mem embeddings and store in ChromaDB
-            for b_start in range(0, len(batch_ids), 8):
-                b_end = b_start + 8
-                slice_docs = batch_docs[b_start:b_end]
-                slice_embs = _embed_texts(slice_docs)
-                collection.add(
-                    ids=batch_ids[b_start:b_end],
-                    documents=slice_docs,
-                    embeddings=slice_embs,
-                    metadatas=batch_metas[b_start:b_end],
-                )
-                del slice_embs
-                _reclaim_memory()
+def embed_json_chunks(doc_id: int, in_json_path: str, db: Session):
+    """Phase 2 (embed-only): reads extracted chunks JSON, computes embeddings in micro-batches, and stores in ChromaDB & SQLite."""
+    doc_record = db.query(Document).filter(Document.id == doc_id).first()
+    if not doc_record:
+        raise ValueError(f"Document {doc_id} not found")
 
-            db.add_all(chunk_entries)
-            doc_record.status = "ready"
-            db.commit()
+    try:
+        with open(in_json_path, "r", encoding="utf-8") as f:
+            items = json.load(f)
+
+        col = _get_collection()
+        chunk_entries = []
+
+        for b_start in range(0, len(items), 8):
+            slice_items = items[b_start : b_start + 8]
+            slice_docs = [it["doc"] for it in slice_items]
+            slice_embs = _embed_texts(slice_docs)
+            col.add(
+                ids=[it["id"] for it in slice_items],
+                documents=slice_docs,
+                embeddings=slice_embs,
+                metadatas=[it["meta"] for it in slice_items],
+            )
+            for it in slice_items:
+                chunk_entries.append(Chunk(
+                    document_id=doc_id,
+                    page_number=it["page_number"],
+                    section_title=it["section_title"],
+                    chunk_index=it["chunk_index"],
+                    vector_id=it["id"],
+                ))
+            del slice_embs
+            _reclaim_memory()
+
+        db.add_all(chunk_entries)
+        doc_record.status = "ready"
+        db.commit()
+    except Exception:
+        doc_record.status = "failed"
+        db.commit()
+        raise
+    finally:
+        _unload_local_embedder()
+        _reclaim_memory()
+
+
+def process_pdf(doc_id: int, file_path: str, db: Session):
+    """Runs extract and embed in two isolated sequential child processes so 100% of OCR/embedding RAM is reclaimed after every PDF."""
+    with _ingest_lock:
+        doc_record = db.query(Document).filter(Document.id == doc_id).first()
+        if not doc_record:
+            return
+
+        # Free cached embedding/OCR/HNSW state in parent web server before launching child workers
+        _unload_ocr_engine()
+        _unload_local_embedder()
+        _reset_chroma_client()
+
+        worker_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ingest_worker.py")
+        tmp_fd, tmp_json = tempfile.mkstemp(prefix=f"ingest_{doc_id}_", suffix=".json")
+        os.close(tmp_fd)
+
+        try:
+            subprocess.run(
+                [sys.executable, "-u", worker_path, "extract", str(doc_id), file_path, tmp_json],
+                check=True,
+            )
+            subprocess.run(
+                [sys.executable, "-u", worker_path, "embed", str(doc_id), tmp_json],
+                check=True,
+            )
         except Exception as e:
-            doc_record.status = "failed"
-            db.commit()
+            db.expire_all()
+            rec = db.query(Document).filter(Document.id == doc_id).first()
+            if rec and rec.status != "ready":
+                rec.status = "failed"
+                db.commit()
             raise e
         finally:
-            if pdf is not None:
+            if os.path.exists(tmp_json):
                 try:
-                    pdf.close()
-                except Exception:
+                    os.remove(tmp_json)
+                except OSError:
                     pass
-            _unload_ocr_engine()
-            _unload_local_embedder()
-            _reclaim_memory()
+            _reset_chroma_client()
 
 
 def delete_document_vectors(doc_id: int, db: Session):
     """Removes chunks from ChromaDB and SQLite."""
     try:
-        collection.delete(where={"document_id": doc_id})
+        _get_collection(refresh=True).delete(where={"document_id": doc_id})
     except Exception:
         pass
     db.query(Chunk).filter(Chunk.document_id == doc_id).delete()
     db.commit()
+    _reset_chroma_client()
 
 
 def _tokenize_for_match(text: str) -> set[str]:
@@ -433,7 +531,8 @@ def query_similar_chunks(queries, n_results: int = 10, category: str = None):
     if not queries:
         return {"documents": [[]], "metadatas": [[]], "distances": [[]], "ids": [[]]}
 
-    total_count = collection.count()
+    col = _get_collection()
+    total_count = col.count()
     if total_count == 0:
         return {"documents": [[]], "metadatas": [[]], "distances": [[]], "ids": [[]]}
 
@@ -459,13 +558,13 @@ def query_similar_chunks(queries, n_results: int = 10, category: str = None):
         is_mostly_hindi = len(re.findall(r"[\u0900-\u097F]", q)) > len(re.findall(r"[A-Za-z]", q))
         try:
             if idx_q < len(q_embeddings):
-                results = collection.query(
+                results = col.query(
                     query_embeddings=[q_embeddings[idx_q]],
                     n_results=semantic_k,
                     where=where_filter,
                 )
             else:
-                results = collection.query(
+                results = col.query(
                     query_texts=[q],
                     n_results=semantic_k,
                     where=where_filter,
@@ -503,7 +602,7 @@ def query_similar_chunks(queries, n_results: int = 10, category: str = None):
     # (names, dates, hostel names, codes) inside long chunks are never dropped.
     if query_tokens:
         try:
-            corpus = collection.get(where=where_filter, include=["documents", "metadatas"])
+            corpus = col.get(where=where_filter, include=["documents", "metadatas"])
             c_ids = corpus.get("ids", [])
             c_docs = corpus.get("documents", [])
             c_metas = corpus.get("metadatas", [])
@@ -536,7 +635,7 @@ def query_similar_chunks(queries, n_results: int = 10, category: str = None):
     all_matches = list(matches_by_id.values())
     # If the user is asking for a date/deadline/schedule, gently prioritize chunks containing dates/months
     combined_q_lower = " ".join(queries).lower()
-    if re.search(r"\b(date|deadline|last|when|schedule|calendar)\b|तिथि|कब|अंतिम", combined_q_lower):
+    if re.search(r"\b(date|deadline|last|when|schedule|calendar|kb|kab|aayegi|aayi)\b|तिथि|कब|अंतिम", combined_q_lower):
         date_pat = re.compile(
             r"(?:\b202[4-9]\b|january|february|march|april|may|june|july|august|september|october|november|december|"
             r"जनवरी|फरवरी|मार्च|अप्रैल|मई|जून|जुलाई|अगस्त|सितम्बर|अक्टूबर|नवम्बर|दिसम्बर)",
@@ -544,6 +643,17 @@ def query_similar_chunks(queries, n_results: int = 10, category: str = None):
         )
         for m in all_matches:
             if date_pat.search(m["document"] or ""):
+                m["distance"] = max(0.0, m["distance"] - 0.14)
+
+    # Prioritize scholarship chunks & fund-transfer rows when asking about scholarship disbursement
+    if re.search(r"scholar|छात्रवृत्ति", combined_q_lower):
+        is_disbursement = bool(re.search(r"\b(kb|kab|aayi|aayegi|aayega|come|release|disburse|transfer|credit|payment)\b|अंतरण|अन्तरण|भुगतान|वितरण|कब", combined_q_lower))
+        for m in all_matches:
+            doc_low = (m["document"] or "").lower()
+            name_low = (m["metadata"].get("document_name") or "").lower()
+            if "scholar" in name_low or "छात्रवृत्ति" in doc_low:
+                m["distance"] = max(0.0, m["distance"] - 0.12)
+            if is_disbursement and ("अंतरण" in doc_low or "अन्तरण" in doc_low or "भुगतान" in doc_low):
                 m["distance"] = max(0.0, m["distance"] - 0.14)
 
     all_matches.sort(key=lambda x: x["distance"])
